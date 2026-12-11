@@ -250,45 +250,6 @@ const getNextNotifyLabel = (settings: NotifySettings): string | null => {
 
 const canNotify = () => typeof window !== 'undefined' && 'Notification' in window;
 
-// --- THÔNG BÁO NỀN (Web Push): nhận thông báo theo lịch kể cả khi đã đóng web ---
-// Cần: public/sw.js, biến môi trường VITE_VAPID_PUBLIC_KEY, bảng push_subscriptions + Edge Function send-daily-push trên Supabase.
-const VAPID_PUBLIC_KEY: string = import.meta.env.VITE_VAPID_PUBLIC_KEY || '';
-const PUSH_PREF_KEY = 'kpi_push_pref'; // 'off' = người dùng đã chủ động tắt thông báo nền
-type PushStatus = 'unsupported' | 'nokey' | 'denied' | 'off' | 'busy' | 'on' | 'error';
-
-const pushSupported = () => typeof window !== 'undefined' && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
-
-const urlBase64ToUint8Array = (base64: string) => {
-  const raw = atob((base64 + '='.repeat((4 - (base64.length % 4)) % 4)).replace(/-/g, '+').replace(/_/g, '/'));
-  return Uint8Array.from(raw, c => c.charCodeAt(0));
-};
-
-const subscribePush = async (): Promise<PushSubscription> => {
-  await navigator.serviceWorker.register('/sw.js');
-  const reg = await navigator.serviceWorker.ready;
-  const existing = await reg.pushManager.getSubscription();
-  return existing || reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC_KEY) as BufferSource });
-};
-
-// Gửi đăng ký + lịch hẹn lên Supabase (qua hàm SQL, không ghi trực tiếp vào bảng)
-const savePushSubscription = async (sub: PushSubscription, settings: NotifySettings): Promise<boolean> => {
-  const keys = sub.toJSON().keys || {};
-  const now = new Date();
-  const { error } = await supabase.rpc('save_push_subscription', {
-    p_endpoint: sub.endpoint,
-    p_p256dh: keys.p256dh,
-    p_auth: keys.auth,
-    p_enabled: settings.enabled,
-    p_days: settings.days,
-    p_times: settings.times,
-    p_tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Ho_Chi_Minh').replace('Asia/Saigon', 'Asia/Ho_Chi_Minh'),
-    // Các giờ đã qua trong hôm nay coi như đã báo, tránh bị báo ngay khi vừa chỉnh lịch
-    p_sent_day: format(now, 'yyyy-MM-dd'),
-    p_sent_keys: settings.times.filter(t => slotDate(now, t).getTime() <= now.getTime()),
-  });
-  return !error;
-};
-
 const safeStorage = {
   get: (key: string): string | null => { try { return localStorage.getItem(key); } catch { return null; } },
   set: (key: string, value: string) => { try { localStorage.setItem(key, value); } catch { /* bỏ qua */ } },
@@ -332,13 +293,12 @@ const buildDailySummary = (tasks: Task[]) => {
   return { title, body: `Tổng ${list.length} công việc: ${parts.join(', ')}.` };
 };
 
-function SettingsModal({ settings, onChange, onClose, onTest, isPrivate, push }: {
+function SettingsModal({ settings, onChange, onClose, onTest, isPrivate }: {
   settings: NotifySettings;
   onChange: (next: NotifySettings) => void;
   onClose: () => void;
   onTest: (delayMs: number) => void;
   isPrivate: boolean;
-  push: { status: PushStatus; error: string; onEnable: () => void; onDisable: () => void };
 }) {
   const [, setTick] = useState(0);
   useEffect(() => { const id = setInterval(() => setTick(n => n + 1), 30000); return () => clearInterval(id); }, []);
@@ -450,24 +410,6 @@ function SettingsModal({ settings, onChange, onClose, onTest, isPrivate, push }:
               {permission === 'denied' && <span className="text-sm text-red-500 font-semibold">Trình duyệt đang chặn thông báo – hãy bật lại trong cài đặt của trang web (biểu tượng ổ khóa cạnh thanh địa chỉ).</span>}
               {permission === 'unsupported' && <span className="text-sm text-slate-500">Trình duyệt không hỗ trợ thông báo hệ thống, web sẽ hiện thông báo ngay trong trang.</span>}
             </div>
-            {!isPrivate && (
-              <div className="rounded-2xl border border-blue-100 bg-blue-50/60 p-4 space-y-2">
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <p className="font-bold text-slate-800 text-sm">Thông báo nền (khi đã đóng web)</p>
-                    <p className="text-xs text-slate-500 mt-0.5">Máy chủ gửi thông báo đúng giờ hẹn, không cần mở web hay trình duyệt đang mở tab.</p>
-                  </div>
-                  {push.status === 'on' && <button onClick={push.onDisable} className="shrink-0 px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-600 text-sm font-semibold hover:bg-slate-50">Tắt</button>}
-                  {(push.status === 'off' || push.status === 'error') && <button onClick={push.onEnable} className="shrink-0 px-3 py-1.5 rounded-lg bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700">Bật</button>}
-                  {push.status === 'busy' && <span className="shrink-0 text-sm text-slate-500">Đang bật...</span>}
-                </div>
-                {push.status === 'on' && <p className="text-sm text-emerald-600 font-semibold flex items-center gap-1"><CheckCircle2 size={16} /> Đang bật – thông báo vẫn đến khi đóng web (trình duyệt cần còn chạy nền và máy có mạng).</p>}
-                {push.status === 'denied' && <p className="text-sm text-red-500">Trình duyệt đang chặn thông báo – hãy cho phép lại trong cài đặt của trang web (biểu tượng ổ khóa cạnh thanh địa chỉ).</p>}
-                {push.status === 'unsupported' && <p className="text-sm text-slate-500">Trình duyệt này chưa hỗ trợ thông báo nền (iPhone/iPad: hãy thêm web vào Màn hình chính trước).</p>}
-                {push.status === 'nokey' && <p className="text-sm text-amber-700">Chưa cấu hình VITE_VAPID_PUBLIC_KEY trên Vercel – xem hướng dẫn cài đặt thông báo nền.</p>}
-                {push.status === 'error' && <p className="text-sm text-red-500 break-words">Không bật được: {push.error}</p>}
-              </div>
-            )}
             <p className="text-sm text-slate-600 bg-slate-50 rounded-xl p-3">
               {nextLabel ? <>Lần báo kế tiếp: <b className="text-blue-700">{nextLabel}</b></> : 'Chưa có lượt báo nào được hẹn (hãy chọn ít nhất 1 ngày).'}
             </p>
@@ -864,13 +806,16 @@ export default function App() {
   useEffect(() => {
     remoteLogOk.current = true;
     setActivities(loadLocalActivities(workspace));
+    let latestMs = 0; // mốc nhật ký mới nhất đã tải: các lần sau chỉ tải phần mới để tiết kiệm băng thông
     const fetchRemote = async () => {
-      if (!remoteLogOk.current) return;
+      if (!remoteLogOk.current || document.hidden) return; // tab đang ẩn thì chưa tải, quay lại tab sẽ tải ngay
+      const since = Math.max(activityCutoffMs(), latestMs - 10 * 60 * 1000); // lùi 10 phút phòng đồng hồ các máy lệch nhau
       const { data, error } = await supabase.from('activity_logs').select('*')
-        .eq('workspace', workspace).gte('created_at', new Date(activityCutoffMs()).toISOString())
+        .eq('workspace', workspace).gte('created_at', new Date(since).toISOString())
         .order('created_at', { ascending: false }).limit(500);
       if (error) { if (isMissingLogTable(error)) remoteLogOk.current = false; return; }
       const rows = (data || []).map(normalizeActivityRow).filter((r): r is ActivityEntry => !!r);
+      rows.forEach(r => { latestMs = Math.max(latestMs, Date.parse(r.ts)); });
       setActivities(prev => mergeActivities([...prev, ...rows], workspace));
       if (!oldLogsPurged.current) { // dọn nhật ký quá 14 ngày (1 lần mỗi phiên)
         oldLogsPurged.current = true;
@@ -1144,83 +1089,12 @@ export default function App() {
     setShowNotifyPrompt(false);
     if (allow && canNotify()) {
       try { await Notification.requestPermission(); } catch { /* bỏ qua */ }
-      if (Notification.permission === 'granted') enablePush(); // cho phép xong thì bật luôn thông báo nền
     }
   };
-
-  // --- Thông báo nền (Web Push) ---
-  const [pushStatus, setPushStatus] = useState<PushStatus>(() =>
-    !pushSupported() ? 'unsupported' : !VAPID_PUBLIC_KEY ? 'nokey' : Notification.permission === 'denied' ? 'denied' : 'off');
-  const [pushError, setPushError] = useState('');
-  const notifySettingsRef = useRef(notifySettings);
-  notifySettingsRef.current = notifySettings;
-
-  const enablePush = async (silent = false) => {
-    if (!pushSupported() || !VAPID_PUBLIC_KEY) return;
-    setPushStatus('busy');
-    setPushError('');
-    try {
-      let permission = Notification.permission;
-      if (permission === 'default') permission = await Notification.requestPermission();
-      if (permission !== 'granted') { setPushStatus(permission === 'denied' ? 'denied' : 'off'); return; }
-      const sub = await subscribePush();
-      if (!(await savePushSubscription(sub, notifySettingsRef.current))) throw new Error('Không lưu được lịch lên Supabase (đã chạy file push_setup.sql chưa?)');
-      safeStorage.set(PUSH_PREF_KEY, 'on');
-      setPushStatus('on');
-      if (!silent) showToast('Đã bật thông báo nền', 'success');
-    } catch (e) {
-      setPushStatus('error');
-      setPushError(e instanceof Error ? e.message : 'Lỗi không xác định');
-    }
-  };
-
-  const disablePush = async () => {
-    try {
-      const reg = await navigator.serviceWorker.getRegistration('/sw.js');
-      const sub = await reg?.pushManager.getSubscription();
-      if (sub) {
-        await supabase.rpc('remove_push_subscription', { p_endpoint: sub.endpoint });
-        await sub.unsubscribe();
-      }
-    } catch { /* bỏ qua */ }
-    safeStorage.set(PUSH_PREF_KEY, 'off');
-    setPushStatus('off');
-  };
-
-  // Đã được cấp quyền từ trước (và chưa chủ động tắt) thì tự đăng ký lại/đồng bộ lịch khi mở web ở giao diện chính
-  useEffect(() => {
-    if (workspace !== 'public' || !pushSupported() || !VAPID_PUBLIC_KEY) return;
-    if (Notification.permission === 'granted' && safeStorage.get(PUSH_PREF_KEY) !== 'off') enablePush(true);
-  }, [workspace]);
-
-  // Đổi ngày/giờ trong Cài đặt -> cập nhật lịch trên máy chủ
-  useEffect(() => {
-    if (pushStatus !== 'on') return;
-    const id = setTimeout(async () => {
-      try {
-        const reg = await navigator.serviceWorker.ready;
-        const sub = await reg.pushManager.getSubscription();
-        if (sub) await savePushSubscription(sub, notifySettings);
-      } catch { /* bỏ qua */ }
-    }, 800);
-    return () => clearTimeout(id);
-  }, [notifySettings, pushStatus]);
-
-  // Bấm vào thông báo nền -> mở tab "Công việc hằng ngày"
-  useEffect(() => {
-    if (new URLSearchParams(window.location.search).get('open') === 'daily') {
-      setActiveSection('cong-viec-hang-ngay');
-      window.history.replaceState(null, '', window.location.pathname);
-    }
-    if (!('serviceWorker' in navigator)) return;
-    const onMessage = (e: MessageEvent) => { if (e.data && e.data.type === 'OPEN_DAILY') setActiveSection('cong-viec-hang-ngay'); };
-    navigator.serviceWorker.addEventListener('message', onMessage);
-    return () => navigator.serviceWorker.removeEventListener('message', onMessage);
-  }, []);
 
   // Bộ hẹn giờ: chỉ chạy ở giao diện chính (public) và sau khi đã tải xong dữ liệu
   useEffect(() => {
-    if (workspace !== 'public' || !tasksLoaded || !notifySettings.enabled || pushStatus === 'on') return; // Đã có thông báo nền từ máy chủ thì không báo lặp trong trang
+    if (workspace !== 'public' || !tasksLoaded || !notifySettings.enabled) return;
     const check = () => {
       const now = new Date();
       if (!notifySettings.days.includes(now.getDay())) return;
@@ -1245,7 +1119,7 @@ export default function App() {
       window.removeEventListener('focus', check);
       window.removeEventListener('online', check);
     };
-  }, [workspace, tasksLoaded, notifySettings, pushStatus]);
+  }, [workspace, tasksLoaded, notifySettings]);
 
   // Kiểm tra mã PIN (dùng chung cho nút Mở khóa và phím Enter)
   const unlockPrivate = async () => {
@@ -1534,7 +1408,6 @@ export default function App() {
           onClose={() => setShowSettings(false)}
           onTest={(delayMs) => { if (delayMs > 0) setTimeout(() => fireDailyNotification.current(), delayMs); else fireDailyNotification.current(); }}
           isPrivate={workspace === 'private'}
-          push={{ status: pushStatus, error: pushError, onEnable: () => enablePush(), onDisable: disablePush }}
         />
       )}
 
