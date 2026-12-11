@@ -188,87 +188,12 @@ type Toast = {
   task?: Task;
   isClosing?: boolean;
 };
-// --- THÔNG BÁO CÔNG VIỆC HẰNG NGÀY (chỉ áp dụng cho giao diện chính) ---
-type NotifySettings = { enabled: boolean; days: number[]; times: string[] };
-
-const NOTIFY_SETTINGS_KEY = 'kpi_notify_settings';
-const NOTIFY_ASKED_KEY = 'kpi_notify_asked';
-const NOTIFY_FIRED_KEY = 'kpi_notify_fired';
-const NOTIFY_LATE_MS = 3 * 60 * 1000; // Trễ quá 3 phút (tab bị ngủ/đóng băng) thì ghi chú "hẹn lúc ..." trong thông báo bù
-const MAX_NOTIFY_TIMES = 8;
-const DEFAULT_NOTIFY: NotifySettings = { enabled: true, days: [1, 2, 3, 4, 5], times: ['08:30'] };
-const WEEKDAY_OPTIONS = [
-  { d: 1, label: 'T2' }, { d: 2, label: 'T3' }, { d: 3, label: 'T4' }, { d: 4, label: 'T5' },
-  { d: 5, label: 'T6' }, { d: 6, label: 'T7' }, { d: 0, label: 'CN' },
-];
-// 48 khung giờ, mỗi khung cách nhau 30 phút
-const TIME_OPTIONS = Array.from({ length: 48 }, (_, i) => `${String(Math.floor(i / 2)).padStart(2, '0')}:${i % 2 === 0 ? '00' : '30'}`);
-
-const slotDate = (base: Date, t: string) => {
-  const [h, m] = t.split(':').map(Number);
-  return new Date(base.getFullYear(), base.getMonth(), base.getDate(), h, m);
-};
-
-// Các lượt đã báo trong ngày (lưu localStorage để không báo lặp, kể cả khi mở nhiều tab / F5)
-const readFired = (dayKey: string): string[] => {
-  try {
-    const saved = JSON.parse(safeStorage.get(NOTIFY_FIRED_KEY) || '{}');
-    return saved.day === dayKey && Array.isArray(saved.keys) ? saved.keys : [];
-  } catch { return []; }
-};
-const writeFired = (dayKey: string, keys: string[]) => safeStorage.set(NOTIFY_FIRED_KEY, JSON.stringify({ day: dayKey, keys }));
-
-// Bộ đếm chạy trong Web Worker: không bị trình duyệt làm chậm như setInterval của tab đang ẩn. Lỗi thì dùng setInterval thường.
-const startTicker = (cb: () => void, ms: number) => {
-  try {
-    const url = URL.createObjectURL(new Blob([`setInterval(() => postMessage(0), ${ms});`], { type: 'application/javascript' }));
-    const worker = new Worker(url);
-    worker.onmessage = cb;
-    return () => { worker.terminate(); URL.revokeObjectURL(url); };
-  } catch {
-    const id = setInterval(cb, ms);
-    return () => clearInterval(id);
-  }
-};
-
-// Lượt báo kế tiếp (để hiển thị trong bảng cài đặt)
-const getNextNotifyLabel = (settings: NotifySettings): string | null => {
-  if (!settings.enabled || settings.days.length === 0) return null;
-  const now = new Date();
-  const fired = readFired(format(now, 'yyyy-MM-dd'));
-  for (let d = 0; d <= 7; d++) {
-    const day = addDays(now, d);
-    if (!settings.days.includes(day.getDay())) continue;
-    const next = [...settings.times].sort().find(t => {
-      const at = slotDate(day, t);
-      return d === 0 ? at.getTime() > now.getTime() && !fired.includes(t) : true;
-    });
-    if (next) return `${d === 0 ? 'Hôm nay' : d === 1 ? 'Ngày mai' : format(day, 'dd/MM')} lúc ${next}`;
-  }
-  return null;
-};
-
-const canNotify = () => typeof window !== 'undefined' && 'Notification' in window;
-
 const safeStorage = {
   get: (key: string): string | null => { try { return localStorage.getItem(key); } catch { return null; } },
   set: (key: string, value: string) => { try { localStorage.setItem(key, value); } catch { /* bỏ qua */ } },
 };
 
-const loadNotifySettings = (): NotifySettings => {
-  try {
-    const raw = safeStorage.get(NOTIFY_SETTINGS_KEY);
-    if (!raw) return DEFAULT_NOTIFY;
-    const p = JSON.parse(raw);
-    const days = Array.isArray(p.days) ? p.days.filter((d: any) => Number.isInteger(d) && d >= 0 && d <= 6) : DEFAULT_NOTIFY.days;
-    const times = Array.isArray(p.times) ? p.times.filter((t: any) => TIME_OPTIONS.includes(t)) : [];
-    return { enabled: p.enabled !== false, days, times: times.length > 0 ? times : DEFAULT_NOTIFY.times };
-  } catch {
-    return DEFAULT_NOTIFY;
-  }
-};
-
-// Danh sách công việc của một ngày (dùng chung cho tab "Công việc hằng ngày" và thông báo)
+// Danh sách công việc của một ngày (dùng cho tab "Công việc hằng ngày")
 const getTasksForDate = (tasks: Task[], date: Date): Task[] => {
   const today = startOfDay(new Date());
   const isToday = isSameDay(date, today);
@@ -279,147 +204,6 @@ const getTasksForDate = (tasks: Task[], date: Date): Task[] => {
       && !!task.startDate && isBefore(startOfDay(parseISO(task.startDate)), addDays(today, 1));
   });
 };
-
-const buildDailySummary = (tasks: Task[]) => {
-  const today = startOfDay(new Date());
-  const list = getTasksForDate(tasks, today);
-  const done = list.filter(t => t.status === TaskStatus.COMPLETED).length;
-  const overdue = list.filter(t => t.status !== TaskStatus.COMPLETED && isBefore(startOfDay(parseISO(t.deadline)), today)).length;
-  const title = `Công việc hôm nay (${format(today, 'dd/MM')})`;
-  if (list.length === 0) return { title, body: 'Hôm nay bạn không có công việc nào cần xử lý.' };
-  const parts = [`${list.length - done} chưa hoàn thành`];
-  if (overdue > 0) parts.push(`${overdue} quá hạn`);
-  parts.push(`${done} đã xong`);
-  return { title, body: `Tổng ${list.length} công việc: ${parts.join(', ')}.` };
-};
-
-function SettingsModal({ settings, onChange, onClose, onTest, isPrivate }: {
-  settings: NotifySettings;
-  onChange: (next: NotifySettings) => void;
-  onClose: () => void;
-  onTest: (delayMs: number) => void;
-  isPrivate: boolean;
-}) {
-  const [, setTick] = useState(0);
-  useEffect(() => { const id = setInterval(() => setTick(n => n + 1), 30000); return () => clearInterval(id); }, []);
-  const nextLabel = getNextNotifyLabel(settings);
-  const [permission, setPermission] = useState<string>(canNotify() ? Notification.permission : 'unsupported');
-
-  const requestPermission = async () => {
-    if (!canNotify()) return;
-    try { setPermission(await Notification.requestPermission()); } catch { /* bỏ qua */ }
-  };
-
-  const toggleDay = (d: number) => {
-    const days = settings.days.includes(d) ? settings.days.filter(x => x !== d) : [...settings.days, d];
-    onChange({ ...settings, days });
-  };
-  const setTime = (idx: number, value: string) => onChange({ ...settings, times: settings.times.map((t, i) => i === idx ? value : t) });
-  const removeTime = (idx: number) => onChange({ ...settings, times: settings.times.filter((_, i) => i !== idx) });
-  const addTime = () => {
-    if (settings.times.length >= MAX_NOTIFY_TIMES) return;
-    // Mặc định lấy khung giờ kế tiếp (cách 30 phút) chưa được dùng
-    let i = TIME_OPTIONS.indexOf(settings.times[settings.times.length - 1]);
-    for (let n = 0; n < TIME_OPTIONS.length; n++) {
-      i = (i + 1) % TIME_OPTIONS.length;
-      if (!settings.times.includes(TIME_OPTIONS[i])) break;
-    }
-    onChange({ ...settings, times: [...settings.times, TIME_OPTIONS[i]] });
-  };
-
-  return (
-    <div className="fixed inset-0 z-[120] bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in" onClick={onClose}>
-      <div className="bg-white rounded-3xl shadow-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
-        <div className="flex items-center justify-between p-6 border-b border-slate-100">
-          <h3 className="text-xl font-bold text-blue-900 flex items-center gap-2"><Settings size={22} /> Cài đặt Website</h3>
-          <button onClick={onClose} className="p-2 rounded-full hover:bg-slate-100 text-slate-500" title="Đóng"><X size={20} /></button>
-        </div>
-
-        <div className="p-6 space-y-6">
-          <div className="flex items-center gap-3 bg-slate-50 p-3 rounded-lg border border-slate-100">
-            <Bell size={20} className="text-blue-600" />
-            <h4 className="font-bold text-slate-800 text-lg">1. Thông báo công việc</h4>
-            <label className="relative inline-flex items-center cursor-pointer ml-auto">
-              <input type="checkbox" checked={settings.enabled} onChange={() => onChange({ ...settings, enabled: !settings.enabled })} className="sr-only peer" />
-              <div className="w-11 h-6 bg-slate-200 rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-600"></div>
-            </label>
-          </div>
-
-          {isPrivate && (
-            <p className="text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-xl p-3">Thông báo chỉ áp dụng cho giao diện chính, không hoạt động ở tài khoản riêng.</p>
-          )}
-
-          <div className={cn("space-y-6 transition-opacity", !settings.enabled && "opacity-50 pointer-events-none")}>
-            <div className="space-y-3">
-              <label className="text-sm font-bold text-slate-600 block">Ngày hiện thông báo</label>
-              <div className="flex gap-2">
-                {WEEKDAY_OPTIONS.map(({ d, label }) => {
-                  const checked = settings.days.includes(d);
-                  return (
-                    <label key={d} className={cn(
-                      "flex-1 flex flex-col items-center gap-1.5 py-2 rounded-xl border-2 cursor-pointer select-none transition-all",
-                      checked ? "border-blue-500 bg-blue-50 text-blue-700" : "border-slate-200 text-slate-500 hover:border-blue-200"
-                    )}>
-                      <span className="text-sm font-bold">{label}</span>
-                      <input type="checkbox" checked={checked} onChange={() => toggleDay(d)} className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500" />
-                    </label>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="space-y-3">
-              <div className="flex items-center justify-between">
-                <label className="text-sm font-bold text-slate-600">Số lần hiện thông báo trong ngày ({settings.times.length})</label>
-                <button
-                  onClick={addTime}
-                  disabled={settings.times.length >= MAX_NOTIFY_TIMES}
-                  className="w-9 h-9 rounded-full bg-blue-600 text-white flex items-center justify-center hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed shadow-sm transition-colors"
-                  title="Thêm lượt thông báo"
-                >
-                  <Plus size={18} />
-                </button>
-              </div>
-              <div className="space-y-2">
-                {settings.times.map((t, idx) => (
-                  <div key={idx} className="flex items-center gap-3 bg-white p-3 rounded-xl border border-slate-200 shadow-sm">
-                    <span className="text-sm font-semibold text-slate-500 w-14">Lần {idx + 1}</span>
-                    <select
-                      value={t}
-                      onChange={e => setTime(idx, e.target.value)}
-                      size={1}
-                      className="flex-1 p-2 rounded-lg border border-slate-200 font-bold text-blue-800 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
-                    >
-                      {TIME_OPTIONS.map(o => <option key={o} value={o}>{o}</option>)}
-                    </select>
-                    {settings.times.length > 1 && (
-                      <button onClick={() => removeTime(idx)} className="p-2 rounded-full text-slate-400 hover:text-red-500 hover:bg-red-50 transition-colors" title="Xóa lượt này"><X size={16} /></button>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div className="flex items-center gap-3 flex-wrap">
-              <button onClick={() => onTest(0)} className="px-4 py-2 rounded-xl bg-slate-100 text-slate-700 font-semibold text-sm hover:bg-slate-200 transition-colors">Gửi thông báo thử</button>
-              <button onClick={() => onTest(10000)} className="px-4 py-2 rounded-xl bg-slate-100 text-slate-700 font-semibold text-sm hover:bg-slate-200 transition-colors" title="Chuyển sang tab/cửa sổ khác trong 10 giây để kiểm tra khi web đang chạy nền">Thử sau 10 giây</button>
-              {permission === 'default' && (
-                <button onClick={requestPermission} className="px-4 py-2 rounded-xl bg-blue-600 text-white font-semibold text-sm hover:bg-blue-700 transition-colors">Cho phép thông báo trình duyệt</button>
-              )}
-              {permission === 'granted' && <span className="text-sm text-emerald-600 font-semibold flex items-center gap-1"><CheckCircle2 size={16} /> Trình duyệt đã cho phép</span>}
-              {permission === 'denied' && <span className="text-sm text-red-500 font-semibold">Trình duyệt đang chặn thông báo – hãy bật lại trong cài đặt của trang web (biểu tượng ổ khóa cạnh thanh địa chỉ).</span>}
-              {permission === 'unsupported' && <span className="text-sm text-slate-500">Trình duyệt không hỗ trợ thông báo hệ thống, web sẽ hiện thông báo ngay trong trang.</span>}
-            </div>
-            <p className="text-sm text-slate-600 bg-slate-50 rounded-xl p-3">
-              {nextLabel ? <>Lần báo kế tiếp: <b className="text-blue-700">{nextLabel}</b></> : 'Chưa có lượt báo nào được hẹn (hãy chọn ít nhất 1 ngày).'}
-            </p>
-            <p className="text-xs text-slate-400">Thông báo chỉ hiện khi trang web đang được mở trong trình duyệt (có thể ở tab nền). Nếu trình duyệt cho tab ngủ để tiết kiệm bộ nhớ hoặc máy ngủ, thông báo sẽ hiện bù ngay khi bạn quay lại. Cài đặt được lưu riêng cho từng trình duyệt.</p>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
 
 // --- NHẬT KÝ HOẠT ĐỘNG (chuông thông báo góc phải) ---
 type ActivityChange = { label: string; from?: string; to?: string };
@@ -732,7 +516,6 @@ export default function App() {
   const [secretClickCount, setSecretClickCount] = useState(0);
 
   // Lấy dữ liệu từ Supabase (Đã kẹp thêm bộ lọc Workspace)
-  const [tasksLoaded, setTasksLoaded] = useState(false); // Đã tải xong dữ liệu thật từ Supabase chưa (để thông báo không báo sai số việc)
   const fetchTasks = async () => {
     const { data, error } = await supabase.from('projects')
       .select('*')
@@ -740,16 +523,12 @@ export default function App() {
       .order('createdAt', { ascending: false });
     if (!error && data) {
       setTasks(data);
-      setTasksLoaded(true);
-    } else if (safeStorage.get(`kpi_tasks_${workspace}`)) {
-      setTasksLoaded(true); // Mất mạng/lỗi Supabase: vẫn báo theo dữ liệu đã lưu gần nhất
     }
   };
 
   // Mỗi khi đổi tài khoản (workspace thay đổi) -> Load lại data & Nhớ vào trình duyệt
   useEffect(() => { 
     safeStorage.set('kpi_workspace', workspace);
-    setTasksLoaded(false);
     fetchTasks(); 
   }, [workspace]);
 
@@ -1050,77 +829,6 @@ export default function App() {
     return () => window.removeEventListener('TRIGGER_VIEW', listener);
   }, []);
 
-  // --- THÔNG BÁO CÔNG VIỆC HẰNG NGÀY ---
-  const [showSettings, setShowSettings] = useState(false);
-  const [showNotifyPrompt, setShowNotifyPrompt] = useState(false);
-  const [notifySettings, setNotifySettings] = useState<NotifySettings>(loadNotifySettings);
-
-  const updateNotifySettings = (next: NotifySettings) => {
-    setNotifySettings(next);
-    safeStorage.set(NOTIFY_SETTINGS_KEY, JSON.stringify(next));
-    // Các giờ đã qua trong hôm nay coi như đã báo, để vừa chỉnh cài đặt xong không bị báo bù ngay
-    const now = new Date();
-    const dayKey = format(now, 'yyyy-MM-dd');
-    writeFired(dayKey, Array.from(new Set([...readFired(dayKey), ...next.times.filter(t => slotDate(now, t).getTime() <= now.getTime())])));
-  };
-
-  // Luôn trỏ tới bản mới nhất để bộ hẹn giờ không bị "cũ" dữ liệu
-  const fireDailyNotification = useRef<(tag?: string, prefix?: string) => void>(() => {});
-  fireDailyNotification.current = (tag = `kpi-test-${Date.now()}`, prefix = '') => {
-    const { title, body } = buildDailySummary(tasks);
-    if (canNotify() && Notification.permission === 'granted') {
-      try {
-        // Mỗi lượt có tag riêng: dùng chung 1 tag sẽ khiến trình duyệt thay thế thông báo cũ một cách âm thầm (không hiện lại)
-        const n = new Notification(title, { body: prefix + body, tag, requireInteraction: true });
-        n.onclick = () => { window.focus(); setActiveSection('cong-viec-hang-ngay'); n.close(); };
-        return;
-      } catch { /* một số trình duyệt di động không cho tạo trực tiếp -> dùng thông báo trong trang */ }
-    }
-    showToast(`${title}: ${prefix}${body}`, 'success');
-  };
-
-  // Lần đầu truy cập ở trình duyệt này: hỏi quyền thông báo
-  useEffect(() => {
-    if (canNotify() && Notification.permission === 'default' && !safeStorage.get(NOTIFY_ASKED_KEY)) setShowNotifyPrompt(true);
-  }, []);
-
-  const answerNotifyPrompt = async (allow: boolean) => {
-    safeStorage.set(NOTIFY_ASKED_KEY, '1');
-    setShowNotifyPrompt(false);
-    if (allow && canNotify()) {
-      try { await Notification.requestPermission(); } catch { /* bỏ qua */ }
-    }
-  };
-
-  // Bộ hẹn giờ: chỉ chạy ở giao diện chính (public) và sau khi đã tải xong dữ liệu
-  useEffect(() => {
-    if (workspace !== 'public' || !tasksLoaded || !notifySettings.enabled) return;
-    const check = () => {
-      const now = new Date();
-      if (!notifySettings.days.includes(now.getDay())) return;
-      const dayKey = format(now, 'yyyy-MM-dd');
-      const fired = readFired(dayKey);
-      // Mọi lượt đã đến giờ mà chưa báo (kể cả bị lỡ do tab ngủ / máy ngủ) -> báo 1 thông báo cho lượt mới nhất
-      const due = notifySettings.times.filter(t => !fired.includes(t) && slotDate(now, t).getTime() <= now.getTime()).sort();
-      if (due.length === 0) return;
-      writeFired(dayKey, [...fired, ...due]);
-      const latest = due[due.length - 1];
-      const late = now.getTime() - slotDate(now, latest).getTime() > NOTIFY_LATE_MS;
-      fireDailyNotification.current(`kpi-${dayKey}-${latest}`, late ? `(Hẹn lúc ${latest}) ` : '');
-    };
-    check();
-    const stopTicker = startTicker(check, 10000);
-    document.addEventListener('visibilitychange', check);
-    window.addEventListener('focus', check);
-    window.addEventListener('online', check);
-    return () => {
-      stopTicker();
-      document.removeEventListener('visibilitychange', check);
-      window.removeEventListener('focus', check);
-      window.removeEventListener('online', check);
-    };
-  }, [workspace, tasksLoaded, notifySettings]);
-
   // Kiểm tra mã PIN (dùng chung cho nút Mở khóa và phím Enter)
   const unlockPrivate = async () => {
     const { data } = await supabase.from('app_settings').select('value').eq('key', 'admin_pin').single();
@@ -1248,13 +956,10 @@ export default function App() {
         {/* NÚT BẤM ẨN DANH: NHÁY CHUỘT 5 LẦN VÀO ĐÂY ĐỂ MỞ BẢNG ĐĂNG NHẬP */}
         <div 
           className="p-6 flex items-center gap-3 border-b border-slate-100 cursor-pointer select-none group"
-          title="Nháy đúp để mở Cài đặt Website"
-          onDoubleClick={() => setShowSettings(true)}
           onClick={() => {
             if (workspace === 'private') return; // Đã đăng nhập rồi thì vô hiệu hóa
             setSecretClickCount(prev => prev + 1);
             if (secretClickCount >= 4) { // Bấm lần thứ 5
-              setShowSettings(false);
               setShowPinModal(true);
               setSecretClickCount(0);
             }
@@ -1400,34 +1105,6 @@ export default function App() {
     onDelete={deleteTask}
   />
 )}
-      {/* BẢNG CÀI ĐẶT WEBSITE (nháy đúp logo KPI) */}
-      {showSettings && (
-        <SettingsModal
-          settings={notifySettings}
-          onChange={updateNotifySettings}
-          onClose={() => setShowSettings(false)}
-          onTest={(delayMs) => { if (delayMs > 0) setTimeout(() => fireDailyNotification.current(), delayMs); else fireDailyNotification.current(); }}
-          isPrivate={workspace === 'private'}
-        />
-      )}
-
-      {/* HỎI QUYỀN THÔNG BÁO LẦN ĐẦU TRUY CẬP */}
-      {showNotifyPrompt && workspace === 'public' && (
-        <div className="fixed bottom-6 right-6 z-[998] bg-white rounded-2xl shadow-2xl border border-blue-100 p-5 w-[340px] animate-in slide-in-from-bottom-8 fade-in">
-          <div className="flex items-start gap-3">
-            <div className="w-10 h-10 rounded-full bg-blue-100 text-blue-600 flex items-center justify-center shrink-0"><Bell size={20} /></div>
-            <div>
-              <p className="font-bold text-slate-800">Bật thông báo công việc?</p>
-              <p className="text-sm text-slate-500 mt-1">Nhận tổng số công việc hằng ngày vào các giờ bạn chọn. Có thể chỉnh trong Cài đặt (nháy đúp vào logo KPI).</p>
-            </div>
-          </div>
-          <div className="flex gap-2 mt-4">
-            <button onClick={() => answerNotifyPrompt(false)} className="flex-1 bg-slate-100 text-slate-600 font-bold py-2 rounded-xl hover:bg-slate-200 transition-colors">Để sau</button>
-            <button onClick={() => answerNotifyPrompt(true)} className="flex-[2] bg-blue-600 text-white font-bold py-2 rounded-xl hover:bg-blue-700 transition-colors">Cho phép</button>
-          </div>
-        </div>
-      )}
-
       {/* MODAL NHẬP MÃ PIN (CÁNH CỬA ẨN) */}
       {showPinModal && (
         <div className="fixed inset-0 z-[999] bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in">
